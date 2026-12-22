@@ -121,3 +121,6 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+# World-model experiments: generated data and visualizations (reproducible from seeds)
+data/
+outputs/
