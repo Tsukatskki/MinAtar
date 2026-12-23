@@ -409,7 +409,7 @@ def evaluate(pred_obs, pred_done, pred_reward, data):
 # ---------------------------------------------------------------------------
 
 def copy_baseline(data):
-    """最笨的世界模型：下一帧 = 当前帧，永远不结束，永远没奖励。完全不看动作。"""
+    """复制帧基线（手写规则，不是模型）：下一帧 = 当前帧，永远不结束，永远没奖励。完全不看动作。"""
     pred_obs = data["obs"].copy()
     pred_done = np.zeros_like(data["done"])
     pred_reward = np.zeros_like(data["reward"])
@@ -417,7 +417,7 @@ def copy_baseline(data):
 
 
 def straight_baseline(data):
-    """只懂"惯性"的世界模型：挡板按动作走，球沿 尾迹→球 的方向再走一格。
+    """直飞基线（手写规则，不是模型）：挡板按动作走，球沿 尾迹→球 的方向再走一格。
 
     它不知道墙、砖、挡板会让球反弹，也不知道游戏会结束、会得分。
     球和尾迹在同一行（或同一列）时，那个方向分量就当作 0，因为只看这一帧确实看不出来。
