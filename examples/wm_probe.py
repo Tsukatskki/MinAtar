@@ -129,13 +129,15 @@ SCENARIOS = [
 ]
 
 
-def make_probe(per_scenario, seed):
-    """为每种局面生成 per_scenario 个起始状态，每个状态 3 个动作各试一次。"""
+def scenario_states(per_scenario, seed):
+    """依次生成每种局面的起始状态，每次产出 (局面编号, 游戏环境)。
+
+    产出的环境会在下一次循环被改写，需要保留就自己 deepcopy 一份。
+    wm_probe 和 wm_rollout 都用它，同一个 seed 得到的局面完全一样。
+    """
     rng = np.random.default_rng(seed)
     env = Environment("breakout", sticky_action_prob=0.0)
     env.seed(seed)
-    columns = {k: [] for k in ("obs", "action", "reward", "done", "next_obs", "event", "refill", "scenario",
-                               "strike", "ball_dir")}
     for s, (name, prepare, check, _) in enumerate(SCENARIOS):
         made, tries = 0, 0
         while made < per_scenario:
@@ -152,22 +154,31 @@ def make_probe(per_scenario, seed):
             _, done = env.act(int(rng.choice(ACTIONS)))
             if done or not check(g):
                 continue
-            obs = env.state()
-            for a in ACTIONS:
-                sim = copy.deepcopy(env)
-                before = copy.copy(sim.env)
-                bricks_before = np.count_nonzero(sim.env.brick_map)
-                reward, done = sim.act(a)
-                row = {"obs": obs, "action": a, "reward": reward, "done": bool(done),
-                       "next_obs": sim.state(),
-                       "event": EVENTS.index(label_event(before, sim.env, reward, done)),
-                       "refill": np.count_nonzero(sim.env.brick_map) > bricks_before,
-                       "scenario": s,
-                       # 画面上看不见、但决定结果的内部状态，网页里展示用
-                       "strike": bool(g.strike), "ball_dir": g.ball_dir}
-                for k, v in row.items():
-                    columns[k].append(v)
+            yield s, env
             made += 1
+
+
+def make_probe(per_scenario, seed):
+    """为每种局面生成 per_scenario 个起始状态，每个状态 3 个动作各试一次。"""
+    columns = {k: [] for k in ("obs", "action", "reward", "done", "next_obs", "event", "refill", "scenario",
+                               "strike", "ball_dir")}
+    for s, env in scenario_states(per_scenario, seed):
+        g = env.env
+        obs = env.state()
+        for a in ACTIONS:
+            sim = copy.deepcopy(env)
+            before = copy.copy(sim.env)
+            bricks_before = np.count_nonzero(sim.env.brick_map)
+            reward, done = sim.act(a)
+            row = {"obs": obs, "action": a, "reward": reward, "done": bool(done),
+                   "next_obs": sim.state(),
+                   "event": EVENTS.index(label_event(before, sim.env, reward, done)),
+                   "refill": np.count_nonzero(sim.env.brick_map) > bricks_before,
+                   "scenario": s,
+                   # 画面上看不见、但决定结果的内部状态，网页里展示用
+                   "strike": bool(g.strike), "ball_dir": g.ball_dir}
+            for k, v in row.items():
+                columns[k].append(v)
     data = {k: np.array(v) for k, v in columns.items()}
     data["event"] = data["event"].astype(np.int8)
     return data
