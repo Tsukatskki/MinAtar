@@ -4,7 +4,7 @@
 （做规划、在想象里训练 actor），没有人纠正它：一个像素的错误会被当成事实继续推演。
 
 两类起点：
-  - 正常对局：验证集各局里随机挑起点，动作用那一局里 actor 实际按过的键；
+  - 标准开局：验证集各局里随机挑起点，动作用那一局里 actor 实际按过的键；
   - 8 种罕见局面：和 wm_probe.py 完全相同的起始状态（同一个 seed），之后由采集数据用的
     actor 在真实游戏里接着玩，得到标准答案；模型用同样的动作序列自己推演。
 
@@ -12,7 +12,7 @@
 
 用法（需要 PyTorch）:
     python examples/wm_rollout.py
-    python examples/wm_rollout.py --models 卷积=outputs/wm_cnn.pt 新模型=outputs/wm_new.pt
+    python examples/wm_rollout.py --models 卷积=outputs/d_cnn_v2d.pt 新模型=outputs/wm_new.pt
 """
 
 import argparse
@@ -29,7 +29,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from breakout_wm import ball_falling_low  # noqa: E402
 from wm_explore import ball_position, load  # noqa: E402
 from wm_probe import SCENARIOS, encode, predict_probs, scenario_states  # noqa: E402
-from wm_train import load_model  # noqa: E402
+from wm_oracle import PARTS, hidden_of, judge, wrong_parts  # noqa: E402
+from wm_train import ArgmaxBall, load_model  # noqa: E402
 
 ACTIONS = [0, 1, 3]
 CHECKPOINTS = [1, 5, 10, 20, 30]
@@ -58,6 +59,7 @@ def scenario_trajectories(per_scenario, seed, horizon, epsilon):
     trajs = []
     for s, env in scenario_states(per_scenario, seed):
         sim = copy.deepcopy(env)
+        hidden0 = hidden_of(sim.env)  # 起点的方向和 strike，规则裁判从这里开始
         frames, actions, rewards, dones = [sim.state()], [], [], []
         for _ in range(horizon):
             a = actor_action(sim, rng, epsilon)
@@ -68,8 +70,11 @@ def scenario_trajectories(per_scenario, seed, horizon, epsilon):
             dones.append(bool(done))
             if done:
                 break
-        trajs.append({"group": SCENARIOS[s][0], "frames": np.array(frames), "actions": np.array(actions),
-                      "rewards": np.array(rewards), "dones": np.array(dones)})
+        frames = np.array(frames)
+        trajs.append({"group": SCENARIOS[s][0], "frames": frames, "actions": np.array(actions),
+                      "rewards": np.array(rewards), "dones": np.array(dones),
+                      # 第一步球落在哪一列：strike 局面里就是穿砖的格子（v2 数据的穿砖摆局只摆在左半边）
+                      "first_x": int(frames[1][..., 1].any(axis=0).argmax()), "hidden0": hidden0})
     return trajs
 
 
@@ -83,8 +88,14 @@ def episode_trajectories(data, starts_per_episode, horizon, seed):
         for st in sorted(starts):
             steps = idx[st:st + horizon]
             frames = np.concatenate([data["obs"][steps[:1]], data["next_obs"][steps]])
-            trajs.append({"group": "正常对局", "frames": frames, "actions": data["action"][steps],
-                          "rewards": data["reward"][steps], "dones": data["done"][steps]})
+            # 起点的方向和 strike：用这一局里起点的前一步推出来（局的第一步就只能只看一帧去猜）
+            hidden0 = None
+            if st > 0:
+                j = idx[st - 1]
+                _, hidden0 = judge(data["obs"][j], data["action"][j], data["next_obs"][j],
+                                   data["reward"][j], data["done"][j])
+            trajs.append({"group": "标准开局", "frames": frames, "actions": data["action"][steps],
+                          "rewards": data["reward"][steps], "dones": data["done"][steps], "hidden0": hidden0})
     return trajs
 
 
@@ -123,8 +134,50 @@ def rollout(model, trajs, device):
     # 第一次出错是第几步（从 1 开始数）；全程没错就记为段落长度 + 1
     first_error = np.array([np.flatnonzero(~step_ok[i, :lengths[i]])[0] + 1
                             if (~step_ok[i, :lengths[i]]).any() else lengths[i] + 1 for i in range(n)])
+    # 规则裁判：从模型自己的上一帧出发，这一步是否符合规则。
+    # 1 符合 / 0 违反 / -1 输入画面坏了，无法判断 / -3 模型按规则推出了漏接，想象里游戏已经结束 / -2 这一段已经结束
+    rule = np.full((n, horizon), -2, dtype=np.int8)
+    parts = np.zeros((n, horizon, len(PARTS)), dtype=bool)  # 违规的那一步错在哪些部分
+    for i in range(n):
+        hidden = trajs[i].get("hidden0")
+        for t in range(lengths[i]):
+            frame = trajs[i]["frames"][0] if t == 0 else imagined[i, t - 1]
+            before = hidden
+            verdict, hidden = judge(frame, trajs[i]["actions"][t], imagined[i, t],
+                                    p_reward[i, t], p_done[i, t], hidden)
+            rule[i, t] = {"ok": 1, "bad": 0, "unknown": -1}[verdict]
+            if verdict == "bad":
+                parts[i, t] = wrong_parts(frame, trajs[i]["actions"][t], imagined[i, t],
+                                          p_reward[i, t], p_done[i, t], before)
+            if verdict == "ok" and p_done[i, t]:
+                rule[i, t + 1:lengths[i]] = -3
+                break
+    balls = imagined[..., 1].sum(axis=(2, 3))
     return {"imagined": imagined, "reward": p_reward, "done": p_done, "step_ok": step_ok,
-            "ball_ok": ball_ok, "first_error": first_error, "lengths": lengths}
+            "ball_ok": ball_ok, "first_error": first_error, "lengths": lengths, "rule": rule, "balls": balls,
+            "parts": parts}
+
+
+def true_event(traj, t):
+    """真实游戏里第 t 步（从 0 数）发生了什么。"""
+    before, after = traj["frames"][t], traj["frames"][t + 1]
+    if traj["dones"][t]:
+        return "漏接"
+    if traj["rewards"][t] > 0:
+        return "打砖"
+    if (after[..., 1] & after[..., 3]).any():
+        return "穿砖"
+    by, bx = np.argwhere(before[..., 1])[0]
+    ty, _ = np.argwhere(before[..., 2])[0]
+    if by == 8 and by > ty:
+        return "接球"
+    ay, ax = np.argwhere(after[..., 1])[0]
+    if ax == bx or ay == by:
+        return "撞墙/顶"
+    return "直飞"
+
+
+EVENT_ORDER = ["直飞", "撞墙/顶", "打砖", "穿砖", "接球", "漏接"]
 
 
 # ---------------------------------------------------------------------------
@@ -137,8 +190,93 @@ def survival(res, mask, k):
     return np.mean(res["first_error"][mask] > need)
 
 
+def row_masks(trajs):
+    """汇总表的每一行：各种起点，strike 局面再按穿砖的格子在左半边还是右半边拆开。"""
+    group_of = np.array([t["group"] for t in trajs])
+    first_x = np.array([t.get("first_x", -1) for t in trajs])
+    rows = []
+    for g in ["标准开局"] + [name for name, *_ in SCENARIOS]:
+        rows.append((g, group_of == g))
+        if g == "strike穿砖":
+            rows.append(("·左半边(0~4列)", (group_of == g) & (first_x < 5)))
+            rows.append(("·右半边(5~9列)", (group_of == g) & (first_x >= 5)))
+    return rows
+
+
+def summary(trajs, results, ks=(1, 30)):
+    """模型 × 起点的汇总表，方便很多个模型并排比较。"""
+    for k in ks:
+        print(f"\n【汇总】前 {k} 步全部正确的段落比例")
+        print(f"{'起点':<14}{'段落':>5}" + "".join(f"{name:>14}" for name in results))
+        for label, m in row_masks(trajs):
+            print(f"{label:<14}{m.sum():>5}" + "".join(f"{survival(res, m, k):>14.0%}" for res in results.values()))
+
+
+def rule_summary(trajs, results):
+    """新指标：每一步是否符合规则（从模型自己的上一帧出发），而不是是否和真实过程一样。"""
+    print("\n【规则一致】从模型自己的上一帧出发，按规则判断每一步。")
+    print("  全程守规则 = 一次违规都没有；只违规 1 次 = 错了一步、之后每步都按规则走；"
+          "画面坏了 = 出现过球/尾迹/挡板不是正好一个（之后无法判断）；"
+          "想象中结束 = 模型按规则推出了漏接（真实游戏并没有结束）")
+    for name, res in results.items():
+        rule = res["rule"]
+        print(f"\n  {name}")
+        print(f"  {'起点':<14}{'段落':>5}{'和真实一致30步':>14}{'全程守规则':>10}{'只违规1次':>10}{'违规≥2次':>9}"
+              f"{'画面坏了':>9}{'想象中结束':>10}{'平均违规':>9}{'违规里球数≠1':>13}")
+        for label, m in row_masks(trajs):
+            r = rule[m]
+            bad = (r == 0).sum(axis=1)
+            broken = (r == -1).any(axis=1)
+            bad_steps = (r == 0)
+            ball_wrong = bad_steps & (res["balls"][m] != 1)
+            share = ball_wrong.sum() / max(bad_steps.sum(), 1)
+            ended = (r == -3).any(axis=1)
+            print(f"  {label:<14}{m.sum():>5}{survival(res, m, 30):>14.0%}{np.mean((bad == 0) & ~broken):>12.0%}"
+                  f"{np.mean((bad == 1) & ~broken):>11.0%}{np.mean((bad >= 2) & ~broken):>11.0%}"
+                  f"{np.mean(broken):>10.0%}{np.mean(ended):>11.0%}{bad.mean():>10.2f}{share:>13.0%}")
+
+    print("\n【违规拆分】违规的那一步错在哪些部分：占全部违规步数的比例（一步可以同时错好几个部分，所以加起来可以超过 100%）")
+    for name, res in results.items():
+        print(f"\n  {name}")
+        print(f"  {'起点':<14}{'违规步数':>8}" + "".join(f"{k:>9}" for k in PARTS))
+        for label, m in row_masks(trajs):
+            bad = res["rule"][m] == 0
+            k = int(bad.sum())
+            shares = res["parts"][m][bad].mean(axis=0) if k else np.zeros(len(PARTS))
+            print(f"  {label:<14}{k:>8}" + "".join(f"{v:>10.0%}" for v in shares))
+        bad = res["rule"] == 0
+        print(f"  {'全部':<14}{int(bad.sum()):>8}" + "".join(f"{v:>10.0%}" for v in res["parts"][bad].mean(axis=0)))
+
+    print("\n【画面是怎么坏的】每段第一张坏掉的画面（模型自己画出来、之后被当作输入的那一帧）")
+    causes = ["没有球", "两个以上球", "尾迹不是1个", "挡板不是1个", "球在最底行没结束"]
+    for name, res in results.items():
+        print(f"\n  {name}")
+        print(f"  {'起点':<14}{'坏掉段落':>8}" + "".join(f"{c:>10}" for c in causes))
+        for label, m in row_masks(trajs):
+            count = dict.fromkeys(causes, 0)
+            for i in np.flatnonzero(m):
+                bad = np.flatnonzero(res["rule"][i] == -1)
+                if not len(bad):
+                    continue
+                f = res["imagined"][i, bad[0] - 1]  # 第 t 步的输入是第 t-1 步的预测
+                nb, nt, npd = f[..., 1].sum(), f[..., 2].sum(), f[9, :, 0].sum()
+                cause = ("没有球" if nb == 0 else "两个以上球" if nb > 1 else "尾迹不是1个" if nt != 1
+                         else "挡板不是1个" if npd != 1 or f[..., 0].sum() != npd else "球在最底行没结束")
+                count[cause] += 1
+            print(f"  {label:<14}{sum(count.values()):>8}" + "".join(f"{count[c]:>10}" for c in causes))
+
+    print("\n【第一次和真实不一样时，真实游戏里正在发生什么】（每个起点里第一次出错的段落，按事件分）")
+    for name, res in results.items():
+        print(f"\n  {name}")
+        print(f"  {'起点':<14}{'出错段落':>8}" + "".join(f"{e:>8}" for e in EVENT_ORDER))
+        for label, m in row_masks(trajs):
+            idx = [i for i in np.flatnonzero(m) if res["first_error"][i] <= res["lengths"][i]]
+            ev = [true_event(trajs[i], res["first_error"][i] - 1) for i in idx]
+            print(f"  {label:<14}{len(idx):>8}" + "".join(f"{ev.count(e):>8}" for e in EVENT_ORDER))
+
+
 def report(trajs, results):
-    groups = ["正常对局"] + [name for name, *_ in SCENARIOS]
+    groups = ["标准开局"] + [name for name, *_ in SCENARIOS]
     group_of = np.array([t["group"] for t in trajs])
     for name, res in results.items():
         print(f"\n【{name}】每格 = 前 k 步全部预测正确（画面、奖励、结束都对）的段落比例")
@@ -156,7 +294,7 @@ def report(trajs, results):
     print("\n出错之后会怎样？第 t 步球的位置是否正确（不管之前有没有出错）：")
     print(f"{'模型':<10}{'起点':<8}" + "".join(f"{f'第{k}步':>8}" for k in [1, 5, 10, 20, 30]))
     for name, res in results.items():
-        for g, m in [("正常对局", group_of == "正常对局"), ("罕见局面", group_of != "正常对局")]:
+        for g, m in [("标准开局", group_of == "标准开局"), ("罕见局面", group_of != "标准开局")]:
             cells = []
             for k in [1, 5, 10, 20, 30]:
                 alive = m & (res["lengths"] >= k)
@@ -168,9 +306,9 @@ def report(trajs, results):
 # 网页：真实过程和模型的想象并排播放
 # ---------------------------------------------------------------------------
 
-def write_html(trajs, results, output, per_group=12):
-    main = "卷积" if "卷积" in results else list(results)[0]
-    groups = ["正常对局"] + [name for name, *_ in SCENARIOS]
+def write_html(trajs, results, output, per_group=12, main=None):
+    main = main if main in results else list(results)[-1]
+    groups = ["标准开局"] + [name for name, *_ in SCENARIOS]
     group_of = np.array([t["group"] for t in trajs])
     examples = {}
     for g in groups:
@@ -192,6 +330,8 @@ def write_html(trajs, results, output, per_group=12):
                     "rewards": [int(r) for r in res["reward"][i, :n]],
                     "dones": [bool(d) for d in res["done"][i, :n]],
                     "ok": [bool(o) for o in res["step_ok"][i, :n]],
+                    "rule": [int(v) for v in res["rule"][i, :n]],
+                    "parts": [int(sum(1 << j for j, w in enumerate(res["parts"][i, k]) if w)) for k in range(n)],
                     "first": int(res["first_error"][i]),
                 }
             items.append(item)
@@ -202,9 +342,19 @@ def write_html(trajs, results, output, per_group=12):
         m = group_of == g
         table[g] = {name: [round(100 * survival(res, m, k)) for k in CHECKPOINTS] for name, res in results.items()}
 
+    rules = {}
+    for g in groups:
+        m = group_of == g
+        rules[g] = {}
+        for name, res in results.items():
+            r = res["rule"][m]
+            bad, broken = (r == 0).sum(axis=1), (r == -1).any(axis=1)
+            rules[g][name] = [round(100 * np.mean((bad == 0) & ~broken)), round(100 * np.mean((bad == 1) & ~broken)),
+                              round(100 * np.mean(broken)), round(100 * np.mean((r == -3).any(axis=1))),
+                              round(float(bad.mean()), 2)]
     payload = {"models": list(results), "main": main, "groups": groups, "checkpoints": CHECKPOINTS,
-               "table": table, "examples": examples,
-               "notes": {name: note for name, _, _, note in SCENARIOS} | {"正常对局": "验证集里正常玩的一段，随机挑起点"}}
+               "table": table, "rules": rules, "examples": examples, "parts": PARTS,
+               "notes": {name: note for name, _, _, note in SCENARIOS} | {"标准开局": "验证集里正常玩的一段，随机挑起点"}}
     page = ROLLOUT_TEMPLATE.replace("__DATA__", json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(page, encoding="utf-8")
@@ -256,11 +406,20 @@ ROLLOUT_TEMPLATE = r"""<!DOCTYPE html>
   <div class="explain">
     第 0 帧给模型真实画面，之后<b>每一步的输入都是模型自己上一步的预测</b>，动作和真实过程一样。
     一旦某一步预测错了，这个错误就会被当成事实继续推演下去。<br>
-    "正常对局"取自验证集；其余 8 种起点和罕见局面测试（实验 A）完全相同，之后由采集数据用的 actor 在真实游戏里接着玩，作为标准答案。
+    "标准开局"取自验证集；其余 8 种起点和罕见局面测试（实验 A）完全相同，之后由采集数据用的 actor 在真实游戏里接着玩，作为标准答案。
   </div>
 
   <h2>总览：前 k 步全部预测正确的比例</h2>
   <div id="table"></div>
+
+  <h2>规则一致：从模型自己的上一帧出发，每一步是否符合规则</h2>
+  <div class="explain">
+    上面的表和<b>真实过程</b>比：一步错了，之后每一帧都和真实不一样。这张表和<b>规则</b>比：第 t 步的输入是模型自己的
+    第 t-1 帧，用真实规则算出"从这张画面出发，下一帧应该是什么"，再看模型画得对不对。错了一步、之后每步都按规则走，只算违规 1 次。<br>
+    全程守规则 = 一次违规都没有；只违规 1 次；画面坏了 = 出现过球、尾迹或挡板不是正好一个（规则没法用，之后无法判断）；
+    想象中结束 = 模型按规则推出了漏接、预测游戏结束（真实游戏并没有结束，之后不再判断）；平均违规 = 每段平均违规几步。
+  </div>
+  <div id="ruleTable"></div>
 
   <h2>逐步对比</h2>
   <div class="row tabs" id="modelTabs"></div>
@@ -273,8 +432,10 @@ ROLLOUT_TEMPLATE = r"""<!DOCTYPE html>
     <div class="side">
       <div id="banner"></div>
       <div id="stepInfo"></div>
-      <div class="note">每一步的预测：绿 = 完全正确，红 = 有错（点击跳转）</div>
+      <div class="note">和真实比：绿 = 和真实画面一样，红 = 不一样（点击跳转）</div>
       <div class="timeline" id="timeline"></div>
+      <div class="note">和规则比：绿 = 从模型上一帧出发符合规则，红 = 违反规则，灰 = 画面坏了无法判断，黑 = 想象里游戏已结束</div>
+      <div class="timeline" id="ruleline"></div>
       <input type="range" id="slider" min="0" value="0">
       <div class="row">
         <button class="ctl" id="prev" title="上一步（←）">◀</button>
@@ -336,6 +497,23 @@ function renderTable() {
   $("table").innerHTML = h + `</table>`;
 }
 
+function renderRuleTable() {
+  const cols = ["全程守规则", "只违规 1 次", "画面坏了", "想象中结束", "平均违规"];
+  let h = `<table class="sv"><tr><th>起点</th>`;
+  D.models.forEach(m => h += `<th colspan="5">${NAME[m] || m}</th>`);
+  h += `</tr><tr><th></th>`;
+  D.models.forEach(() => cols.forEach(c => h += `<th>${c}</th>`));
+  h += `</tr>`;
+  D.groups.forEach(g => {
+    h += `<tr><td class="g">${g}</td>`;
+    D.models.forEach(m => { const [a, b, c, e, d] = D.rules[g][m];
+      const bg = a >= 90 ? "#e7f5ea" : a >= 60 ? "#fff6dd" : "#fdecea";
+      h += `<td style="background:${bg}">${a}%</td><td>${b}%</td><td>${c}%</td><td>${e}%</td><td>${d}</td>`; });
+    h += `</tr>`;
+  });
+  $("ruleTable").innerHTML = h + `</table>`;
+}
+
 function renderControls() {
   $("modelTabs").innerHTML = "<span>模型：</span>";
   D.models.forEach(m => {
@@ -372,6 +550,10 @@ function show() {
     info += `<br>上一步动作：${ACT[e.actions[k]]}<br>真实：奖励 ${rw}，${dn ? "游戏结束" : "继续"}　｜　模型：` +
             mk(prw === rw, `奖励 ${prw}`) + "，" + mk(pdn === dn, pdn ? "游戏结束" : "继续");
   }
+  if (t > 0) { const v = m.rule[t - 1];
+    const wrong = D.parts.filter((p, j) => (m.parts[t - 1] >> j) & 1).join("、");
+    info += `<br>规则裁判（从模型上一帧出发）：` + (v === 1 ? "符合规则" : v === 0 ? `<span class="bad">违反规则（错在：${wrong}）</span>`
+      : v === -3 ? "想象里游戏已结束（模型按规则推出了漏接）" : "画面坏了，无法判断"); }
   if (t < n) info += `<br>这一步要按：<b>${ACT[e.actions[t]]}</b>`;
   $("stepInfo").innerHTML = info;
   const tl = $("timeline"); tl.innerHTML = "";
@@ -380,6 +562,15 @@ function show() {
     if (k + 1 === t) d.className = "cur";
     d.title = `第 ${k + 1} 步：${ok ? "正确" : "有错"}`; d.onclick = () => { t = k + 1; show(); };
     tl.appendChild(d);
+  });
+  const rl = $("ruleline"); rl.innerHTML = "";
+  m.rule.forEach((v, k) => {
+    const d = document.createElement("div");
+    d.style.background = v === 1 ? "#43a35a" : v === 0 ? "#d9452b" : v === -3 ? "#333" : "#b5b5b5";
+    if (k + 1 === t) d.className = "cur";
+    d.title = `第 ${k + 1} 步：` + (v === 1 ? "符合规则" : v === 0 ? "违反规则" : v === -3 ? "想象里游戏已结束" : "画面坏了，无法判断");
+    d.onclick = () => { t = k + 1; show(); };
+    rl.appendChild(d);
   });
 }
 
@@ -404,7 +595,7 @@ document.addEventListener("keydown", ev => {
 const h = location.hash.match(/^#g(\d)-(\d+)(?:-(\d+))?$/);
 if (h && +h[1] < D.groups.length) { group = D.groups[+h[1]]; ex = Math.min(+h[2], D.examples[group].length - 1);
   $("group").value = group; if (h[3]) t = +h[3]; }
-renderTable(); renderControls(); renderExamples(); show();
+renderTable(); renderRuleTable(); renderControls(); renderExamples(); show();
 </script>
 </body>
 </html>
@@ -416,23 +607,31 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--val", type=Path, default=Path("data/breakout_val.npz"))
     parser.add_argument("--models", nargs="+", metavar="名字=路径",
-                        default=["MLP=outputs/wm_mlp.pt", "卷积=outputs/wm_cnn.pt",
-                                 "卷积无坐标=outputs/wm_cnn_nocoord.pt"],
-                        help="要对比的模型，按顺序排列；文件不存在的会跳过")
+                        default=["卷积·v1去重=outputs/d_cnn_v1d.pt", "卷积·v2去重=outputs/d_cnn_v2d.pt"],
+                        help="要对比的模型，按顺序排列；文件不存在的会跳过。"
+                             "路径后面加 +argmax = 预测时球只取概率最大的一格")
     parser.add_argument("--horizon", type=int, default=30, help="每段最多推演多少步")
     parser.add_argument("--per-scenario", type=int, default=200, help="每种罕见局面的起点数")
     parser.add_argument("--starts-per-episode", type=int, default=5, help="验证集每局挑几个起点")
     parser.add_argument("--epsilon", type=float, default=0.2, help="罕见局面之后，actor 随机按键的比例")
     parser.add_argument("--seed", type=int, default=123, help="和 wm_probe.py 相同，起始状态才一样")
     parser.add_argument("--html", type=Path, default=Path("outputs/rollout.html"))
+    parser.add_argument("--main", default=None, help="网页里按哪个模型挑例子（默认：最后一个）")
+    parser.add_argument("--summary-only", action="store_true", help="只打印汇总表，不打印每个模型的详细表")
+    parser.add_argument("--save", type=Path, default=None,
+                        help="把每一段的结果存成 .npz（给 wm_compare_seeds.py 做多个种子的统计比较）")
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     models = {}
     for spec in args.models:
         name, path = spec.split("=", 1)
+        argmax = path.endswith("+argmax")  # 路径后面加 +argmax：预测时球只取概率最大的一格（不重训）
+        path = path.removesuffix("+argmax")
         if Path(path).exists():
             models[name] = load_model(Path(path), device)
+            if argmax:
+                models[name] = ArgmaxBall(models[name]).eval()
         else:
             print(f"跳过 {name}：找不到 {path}")
 
@@ -440,8 +639,20 @@ def main():
     trajs += scenario_trajectories(args.per_scenario, args.seed, args.horizon, args.epsilon)
     print(f"共 {len(trajs)} 段，每段最多 {args.horizon} 步")
     results = {name: rollout(model, trajs, device) for name, model in models.items()}
-    report(trajs, results)
-    write_html(trajs, results, args.html)
+    if not args.summary_only:
+        report(trajs, results)
+    summary(trajs, results)
+    rule_summary(trajs, results)
+    if args.save:
+        save = {"models": np.array(list(results)), "group": np.array([t["group"] for t in trajs]),
+                "first_x": np.array([t.get("first_x", -1) for t in trajs])}
+        for k, res in enumerate(results.values()):
+            for key in ("first_error", "lengths", "rule"):
+                save[f"m{k}_{key}"] = res[key]
+        args.save.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(args.save, **save)
+        print(f"每段结果 -> {args.save}")
+    write_html(trajs, results, args.html, main=args.main)
 
 
 if __name__ == "__main__":
