@@ -96,13 +96,14 @@ def collect(mix, seed, max_steps, output):
     env = Environment("breakout", sticky_action_prob=0.0)
     env.seed(seed)
     rng = np.random.default_rng(seed)
-    keys = ("obs", "action", "reward", "done", "truncated", "next_obs",
+    keys = ("prev_obs", "obs", "action", "reward", "done", "truncated", "next_obs",
             "episode", "epsilon", "event", "refill")
     columns = {k: [] for k in keys}
     episode = 0
     for epsilon, count in mix:
         for _ in range(count):
             env.reset()
+            prev = None  # 上一帧（两帧输入用）；每局第一步没有更早的画面，用当前画面本身
             for t in range(max_steps):
                 obs = env.state()
                 game = env.env
@@ -115,6 +116,7 @@ def collect(mix, seed, max_steps, output):
                 bricks_before = np.count_nonzero(game.brick_map)
                 reward, done = env.act(action)
                 row = {
+                    "prev_obs": obs if prev is None else prev,
                     "obs": obs, "action": action, "reward": reward, "done": bool(done),
                     # cut off by us, not by the game: the world model should not learn this
                     "truncated": (not done) and t == max_steps - 1,
@@ -124,6 +126,7 @@ def collect(mix, seed, max_steps, output):
                 }
                 for k in keys:
                     columns[k].append(row[k])
+                prev = obs
                 if done:
                     break
             episode += 1

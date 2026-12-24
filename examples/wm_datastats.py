@@ -92,7 +92,7 @@ def compare(paths):
     print("  " + " " * width + "".join(f"{n:>18} " for n in names))
     row("总数", totals, totals)
     from wm_dedup import sample_keys
-    row("不重复的样本", [len(np.unique(sample_keys(d), axis=0)) for d in sets], totals)
+    row("不重复的样本", [len(np.unique(sample_keys(d)[0], axis=0)) for d in sets], totals)
 
     print("\n[来源]（互斥，加起来是 100%）")
     labels = []
