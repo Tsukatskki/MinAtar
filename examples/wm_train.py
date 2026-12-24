@@ -1,11 +1,13 @@
 """训练第一个 Breakout 世界模型：一个小卷积网络。
 
 输入：当前画面 (10x10x4) + 动作。输出：下一帧画面、这一步的奖励、游戏是否结束。
+--frames 2：输入再加上一帧画面（上一帧 4 个通道在前，当前帧 4 个通道在后，共 8 个通道）。
 训练完用 wm_explore.py 里同一个 evaluate 打分，和复制帧、直飞两条及格线对比。
 
 用法（需要 PyTorch，本机在 WSL 的 ~/anaconda3 里有）:
     python examples/wm_train.py --train data/breakout_train.npz --val data/breakout_val.npz
     python examples/wm_train.py --arch mlp     # 对照：只能学到表象的全连接网络
+    python examples/wm_train.py --frames 2 --train data/breakout_train_v2_2f_dedup.npz --val data/breakout_val_2f.npz
 """
 
 import argparse
@@ -22,9 +24,15 @@ from wm_explore import evaluate, load
 ACTIONS = [0, 1, 3]  # 最小动作集：不动、左、右
 
 
-def to_tensors(data, device):
-    """把 numpy 数据变成网络要的格式：通道放在前面 (N, C, H, W)，0/1 变成浮点数。"""
+def to_tensors(data, device, frames=1):
+    """把 numpy 数据变成网络要的格式：通道放在前面 (N, C, H, W)，0/1 变成浮点数。
+
+    frames=2：输入 = 上一帧 + 当前帧，拼成 8 个通道（上一帧在前）。
+    """
     obs = torch.from_numpy(data["obs"]).permute(0, 3, 1, 2).float()
+    if frames == 2:
+        prev = torch.from_numpy(data["prev_obs"]).permute(0, 3, 1, 2).float()
+        obs = torch.cat([prev, obs], dim=1)
     next_obs = torch.from_numpy(data["next_obs"]).permute(0, 3, 1, 2).float()
     action = torch.from_numpy(np.searchsorted(ACTIONS, data["action"]))  # 0/1/3 -> 0/1/2
     reward = torch.from_numpy(data["reward"]).float()
@@ -52,15 +60,16 @@ class WorldModel(nn.Module):
     一路广播回每个格子，让每个格子也能知道全局情况。
     """
 
-    def __init__(self, width=64, blocks=4, coords=True, ball="sigmoid"):
+    def __init__(self, width=64, blocks=4, coords=True, ball="sigmoid", frames=1):
         super().__init__()
+        self.frames = frames  # 输入几帧画面：1 = 只看当前帧；2 = 上一帧 + 当前帧
         # ball="softmax"：球通道的 10x10 个分数不再是 100 个独立的"有没有"，而是摊平成一个
         # "球在哪一格"的 100 选 1（训练用 100 类交叉熵，预测取概率最大的一格），保证正好一个球
         self.ball_softmax = ball == "softmax"
         # 输入通道：4 个画面通道 + 3 个动作通道（独热，铺满整张图）+ 2 个坐标通道（让网络知道自己在哪一格）
         # coords=False 时去掉坐标通道：网络就只能靠画面内容（和图边缘的补零）判断位置
         self.use_coords = coords
-        self.stem = nn.Conv2d(4 + 3 + (2 if coords else 0), width, 3, padding=1)
+        self.stem = nn.Conv2d(4 * frames + 3 + (2 if coords else 0), width, 3, padding=1)
         self.trunk = nn.Sequential(*[ResBlock(width) for _ in range(blocks)])
         self.summary = nn.Sequential(nn.Linear(2 * width, width), nn.ReLU())
         self.pixel_head = nn.Sequential(nn.Conv2d(2 * width, width, 1), nn.ReLU(), nn.Conv2d(width, 4, 1))
@@ -88,6 +97,8 @@ class MLPWorldModel(nn.Module):
     它能学到的只有"哪些像素经常一起出现"。用来和卷积模型对照。
     """
 
+    frames = 1
+
     def __init__(self, width=512, depth=3):
         super().__init__()
         layers, size = [], 400 + 3
@@ -113,6 +124,7 @@ class ArgmaxBall(nn.Module):
     def __init__(self, model):
         super().__init__()
         self.model = model
+        self.frames = getattr(model, "frames", 1)
 
     def forward(self, obs, action):
         pixel_logits, reward_logit, done_logit = self.model(obs, action)
@@ -123,10 +135,11 @@ class ArgmaxBall(nn.Module):
         return pixel_logits, reward_logit, done_logit
 
 
-def build_model(arch, width, blocks, coords=True, ball="sigmoid"):
+def build_model(arch, width, blocks, coords=True, ball="sigmoid", frames=1):
     if arch == "mlp":
+        assert frames == 1, "MLP 只支持单帧输入"
         return MLPWorldModel(width, blocks)
-    return WorldModel(width, blocks, coords, ball)
+    return WorldModel(width, blocks, coords, ball, frames)
 
 
 def for_inference(model):
@@ -138,7 +151,7 @@ def load_model(path, device):
     """读回训练好的模型（卷积或 MLP），切到评估模式。softmax 球的模型会包成"球画在概率最大的一格"。"""
     ckpt = torch.load(path, map_location=device)
     model = build_model(ckpt.get("arch", "cnn"), ckpt["width"], ckpt["blocks"], ckpt.get("coords", True),
-                        ckpt.get("ball", "sigmoid")).to(device)
+                        ckpt.get("ball", "sigmoid"), ckpt.get("frames", 1)).to(device)
     model.load_state_dict(ckpt["model"])
     return for_inference(model).eval()
 
@@ -203,10 +216,11 @@ def train(args):
     print(f"设备: {device}" + (f" ({torch.cuda.get_device_name(0)})" if device == "cuda" else ""))
 
     train_data, val_data = load(args.train), load(args.val)
-    train_t, val_t = to_tensors(train_data, device), to_tensors(val_data, device)
+    train_t, val_t = to_tensors(train_data, device, args.frames), to_tensors(val_data, device, args.frames)
     n = len(train_t[0])
 
-    model = build_model(args.arch, args.width, args.blocks, not args.no_coords, args.ball).to(device)
+    model = build_model(args.arch, args.width, args.blocks, not args.no_coords, args.ball, args.frames).to(device)
+    print(f"输入：{'上一帧 + 当前帧（两帧）' if args.frames == 2 else '只有当前帧（一帧）'} + 动作")
     print(f"球的输出：{'100 选 1（softmax + 交叉熵）' if args.ball == 'softmax' else '每格独立判断（sigmoid）'}")
     print(f"结构: {args.arch}，训练样本 {n}，验证样本 {len(val_t[0])}，参数量 {sum(p.numel() for p in model.parameters()):,}")
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -250,7 +264,7 @@ def train(args):
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     torch.save({"model": model.state_dict(), "arch": args.arch, "width": args.width, "blocks": args.blocks,
-                "coords": not args.no_coords, "ball": args.ball}, args.output)
+                "coords": not args.no_coords, "ball": args.ball, "frames": args.frames}, args.output)
     print(f"模型已保存到 {args.output}")
 
     print("\n===== 验证集上的完整评分 =====")
@@ -267,6 +281,8 @@ def main():
     parser.add_argument("--no-coords", action="store_true", help="卷积模型不加坐标通道")
     parser.add_argument("--ball", choices=["sigmoid", "softmax"], default="sigmoid",
                         help="球的输出：sigmoid 每格独立判断；softmax 100 选 1，保证正好一个球")
+    parser.add_argument("--frames", type=int, choices=[1, 2], default=1,
+                        help="输入几帧画面：1 只看当前帧；2 上一帧 + 当前帧（数据里要有 prev_obs）")
     parser.add_argument("--output", type=Path, default=None, help="默认 outputs/wm_<arch>.pt")
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--updates", type=int, default=None,

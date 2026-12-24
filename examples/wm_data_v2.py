@@ -140,6 +140,26 @@ def check_strike(g):
     return g.strike and 0 <= y <= 9 and g.brick_map[y, x] == 1 and x in STRIKE_COLUMNS
 
 
+def came_from(y, x, d):
+    """球在 (y, x)、方向 d：它上一步应该在哪一格。用来给摆出来的局面配一个说得通的尾迹。
+
+    撞墙时横坐标被夹住，所以越界就当它是沿着墙过来的；撞顶同理。
+    """
+    dx, dy = STEP[d]
+    px, py = x - dx, y - dy
+    if not 0 <= px <= 9:
+        px = x
+    if not 0 <= py <= 9:
+        py = y
+    return py, px
+
+
+def fix_trail(g):
+    """把尾迹放到球"来的那一格"。游戏走一步时会先用球的位置覆盖尾迹，所以这不改变任何结果，
+    只是让"走这一步之前"的那张画面（两帧输入里的上一帧）前后说得通。"""
+    g.last_y, g.last_x = came_from(g.ball_y, g.ball_x, g.ball_dir)
+
+
 # 名字 -> (摆局面的方法, 先走一步之后的检查)
 STARTS = {"摆局·没有砖": (start_empty, None), "摆局·砖很少": (start_few, None),
           "摆局·球在砖缝": (start_in_gap, None), "摆局·挡板很远": (start_far, None),
@@ -150,14 +170,22 @@ STARTS = {"摆局·没有砖": (start_empty, None), "摆局·砖很少": (start_
 # 采集
 # ---------------------------------------------------------------------------
 
-KEYS = ("obs", "action", "reward", "done", "truncated", "next_obs", "episode", "epsilon", "event",
-        "refill", "source")
+KEYS = ("prev_obs", "obs", "action", "reward", "done", "truncated", "next_obs", "episode", "epsilon",
+        "event", "refill", "source")
 
 
 class Recorder:
+    """记录每一步。prev_obs 是上一步的画面（两帧输入用）：
+
+    - 一段中间的步：就是前一步的 obs；
+    - 标准开局的第一步：reset 之前没有画面，用当前画面本身（reset 时尾迹和球在同一格，表示"还没动"）；
+    - 摆局的第一步：先走的那一步（不记录）之前的画面。
+    """
+
     def __init__(self):
         self.columns = {k: [] for k in KEYS}
         self.episode = 0
+        self.prev = None  # 下一步记录时的上一帧；None 表示用当前画面本身
 
     def __len__(self):
         return len(self.columns["obs"])
@@ -170,6 +198,7 @@ class Recorder:
         bricks_before = np.count_nonzero(game.brick_map)
         reward, done = env.act(action)
         row = {
+            "prev_obs": obs if self.prev is None else self.prev,
             "obs": obs, "action": action, "reward": reward, "done": bool(done),
             "truncated": (not done) and last,
             "next_obs": env.state(), "episode": self.episode, "epsilon": eps,
@@ -179,10 +208,13 @@ class Recorder:
         }
         for k in KEYS:
             self.columns[k].append(row[k])
+        self.prev = obs
         return done
 
-    def play(self, env, rng, source, max_steps, epsilon=None):
-        """从 env 当前状态开始玩，记录每一步。epsilon=None 表示用"高处随机"。"""
+    def play(self, env, rng, source, max_steps, epsilon=None, prev=None):
+        """从 env 当前状态开始玩，记录每一步。epsilon=None 表示用"高处随机"。
+        prev：第一步的上一帧（摆局传先走那一步之前的画面；标准开局不传）。"""
+        self.prev = prev
         for t in range(max_steps):
             eps = high_random_epsilon(env.env) if epsilon is None else epsilon
             action = actor_action(env, rng, eps)
@@ -202,6 +234,7 @@ def refill_moments(env):
 
     能变的只有球的列、球从哪边来、挡板位置，一共 200 种。为了让尾迹一定由规则产生，
     先把球摆在第 7 行，让真实游戏走一步把它带到第 8 行（这一步不记录）。
+    返回 [(环境, 走那一步之前的画面)]，后者是两帧输入里的上一帧。
     """
     found = {}
     for x in range(10):
@@ -212,23 +245,28 @@ def refill_moments(env):
                     g = e.env
                     g.brick_map = np.zeros((10, 10))
                     g.ball_y, g.ball_x, g.ball_dir = 7, x, d
-                    g.last_y, g.last_x, g.pos, g.strike = 6, x, pos, False
+                    g.pos, g.strike = pos, False
+                    fix_trail(g)
+                    prev = e.state()
                     e.act(a)
                     if ball_falling_low(g):
-                        found.setdefault(e.state().tobytes(), e)
+                        found.setdefault(e.state().tobytes(), (e, prev))
     return list(found.values())
 
 
 def special_start(env, rng, prepare, check):
-    """摆一个罕见局面，真实游戏先走一步（不记录）。成功返回 True。"""
+    """摆一个罕见局面，真实游戏先走一步（不记录）。
+    成功返回先走那一步之前的画面（两帧输入里第一步的上一帧），失败返回 None。"""
     env.reset()
     g = env.env
     g.pos = int(rng.integers(10))
     g.strike = False
     if not prepare(rng, g):
-        return False
+        return None
+    fix_trail(g)
+    prev = env.state()
     _, done = env.act(int(rng.choice(ACTIONS)))
-    return not done and (check is None or check(g))
+    return prev if not done and (check is None or check(g)) else None
 
 
 def collect(args):
@@ -254,11 +292,12 @@ def collect(args):
     while len(rec) - start_len < budget:
         name = names[rng.choice(len(names), p=p)]
         for _ in range(10000):
-            if special_start(env, rng, *STARTS[name]):
+            prev = special_start(env, rng, *STARTS[name])
+            if prev is not None:
                 break
         else:
             raise SystemExit(f"「{name}」摆了 10000 次都没成功")
-        rec.play(env, rng, name, min(args.fragment, budget - (len(rec) - start_len)))
+        rec.play(env, rng, name, min(args.fragment, budget - (len(rec) - start_len)), prev=prev)
     print(f"摆局片段：{len(rec) - start_len} 步")
 
     # 3) 标准开局·高处随机：打得久的好对局，补齐到总步数
@@ -271,8 +310,9 @@ def collect(args):
     # 4) 摆局·补砖穷举：补砖时刻一共只有 200 种画面 × 3 个动作 = 600 种，全部放进去
     start_len = len(rec)
     env.reset()
-    for moment in refill_moments(env):
+    for moment, prev in refill_moments(env):
         for a in ACTIONS:
+            rec.prev = prev
             rec.step(copy.deepcopy(moment), a, "摆局·补砖穷举", 0.0, last=True)
             rec.episode += 1
     print(f"摆局·补砖穷举：{len(rec) - start_len} 步")

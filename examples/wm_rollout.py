@@ -57,7 +57,7 @@ def scenario_trajectories(per_scenario, seed, horizon, epsilon):
     """从 8 种罕见局面出发，actor 在真实游戏里玩 horizon 步（或直到游戏结束）。"""
     rng = np.random.default_rng(seed + 1)
     trajs = []
-    for s, env in scenario_states(per_scenario, seed):
+    for s, env, prev in scenario_states(per_scenario, seed):
         sim = copy.deepcopy(env)
         hidden0 = hidden_of(sim.env)  # 起点的方向和 strike，规则裁判从这里开始
         frames, actions, rewards, dones = [sim.state()], [], [], []
@@ -71,7 +71,7 @@ def scenario_trajectories(per_scenario, seed, horizon, epsilon):
             if done:
                 break
         frames = np.array(frames)
-        trajs.append({"group": SCENARIOS[s][0], "frames": frames, "actions": np.array(actions),
+        trajs.append({"group": SCENARIOS[s][0], "frames": frames, "prev0": prev, "actions": np.array(actions),
                       "rewards": np.array(rewards), "dones": np.array(dones),
                       # 第一步球落在哪一列：strike 局面里就是穿砖的格子（v2 数据的穿砖摆局只摆在左半边）
                       "first_x": int(frames[1][..., 1].any(axis=0).argmax()), "hidden0": hidden0})
@@ -94,7 +94,9 @@ def episode_trajectories(data, starts_per_episode, horizon, seed):
                 j = idx[st - 1]
                 _, hidden0 = judge(data["obs"][j], data["action"][j], data["next_obs"][j],
                                    data["reward"][j], data["done"][j])
-            trajs.append({"group": "标准开局", "frames": frames, "actions": data["action"][steps],
+            # 起点的上一帧（两帧输入的模型要用）：数据里有 prev_obs 就用；局的第一步上一帧就是自己
+            prev0 = data["prev_obs"][steps[0]] if "prev_obs" in data else frames[0]
+            trajs.append({"group": "标准开局", "frames": frames, "prev0": prev0, "actions": data["action"][steps],
                           "rewards": data["reward"][steps], "dones": data["done"][steps], "hidden0": hidden0})
     return trajs
 
@@ -104,11 +106,17 @@ def episode_trajectories(data, starts_per_episode, horizon, seed):
 # ---------------------------------------------------------------------------
 
 def rollout(model, trajs, device):
-    """所有段落一起推演：第 0 帧用真实画面，之后每一步的输入都是模型上一步的预测。"""
+    """所有段落一起推演：第 0 帧用真实画面，之后每一步的输入都是模型上一步的预测。
+
+    两帧输入的模型：第一步吃（真实的上一帧, 真实的第 0 帧），第二步吃（真实的第 0 帧, 自己预测的第 1 帧），
+    之后两帧都是自己的预测。
+    """
+    two = getattr(model, "frames", 1) == 2
     n = len(trajs)
     lengths = np.array([len(t["actions"]) for t in trajs])
     horizon = lengths.max()
     current = np.stack([t["frames"][0] for t in trajs])
+    previous = np.stack([t["prev0"] for t in trajs])
     imagined = np.zeros((n, horizon, 10, 10, 4), dtype=bool)
     p_reward = np.zeros((n, horizon), dtype=np.int64)
     p_done = np.zeros((n, horizon), dtype=bool)
@@ -116,7 +124,8 @@ def rollout(model, trajs, device):
     ball_ok = np.zeros((n, horizon), dtype=bool)  # 这一步预测的球位置正确（不管之前错没错）
     for t in range(horizon):
         alive = np.flatnonzero(lengths > t)
-        obs_t = torch.from_numpy(current[alive]).permute(0, 3, 1, 2).float().to(device)
+        inp = np.concatenate([previous[alive], current[alive]], axis=-1) if two else current[alive]
+        obs_t = torch.from_numpy(inp).permute(0, 3, 1, 2).float().to(device)
         acts = np.array([trajs[i]["actions"][t] for i in alive])
         act_t = torch.from_numpy(np.searchsorted(ACTIONS, acts)).to(device)
         pix, rew, done = predict_probs(model, [obs_t, act_t])
@@ -130,6 +139,7 @@ def rollout(model, trajs, device):
         step_ok[alive, t] = ((pred == true).all(axis=(1, 2, 3)) & (p_reward[alive, t] == t_rew)
                              & (p_done[alive, t] == t_done))
         ball_ok[alive, t] = (ball_position(pred) == ball_position(true)) & (pred[..., 1].sum(axis=(1, 2)) == 1)
+        previous[alive] = current[alive]
         current[alive] = pred  # 关键：下一步的输入是模型自己的预测
     # 第一次出错是第几步（从 1 开始数）；全程没错就记为段落长度 + 1
     first_error = np.array([np.flatnonzero(~step_ok[i, :lengths[i]])[0] + 1
@@ -605,7 +615,8 @@ renderTable(); renderRuleTable(); renderControls(); renderExamples(); show();
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--val", type=Path, default=Path("data/breakout_val.npz"))
+    parser.add_argument("--val", type=Path, default=Path("data/breakout_val_2f.npz"),
+                        help="验证集（带 prev_obs 的版本，两帧模型起点要用上一帧；其余内容和旧版完全一样）")
     parser.add_argument("--models", nargs="+", metavar="名字=路径",
                         default=["卷积·v1去重=outputs/d_cnn_v1d.pt", "卷积·v2去重=outputs/d_cnn_v2d.pt"],
                         help="要对比的模型，按顺序排列；文件不存在的会跳过。"
@@ -635,7 +646,10 @@ def main():
         else:
             print(f"跳过 {name}：找不到 {path}")
 
-    trajs = episode_trajectories(load(args.val), args.starts_per_episode, args.horizon, args.seed)
+    val = load(args.val)
+    if "prev_obs" not in val and any(m.frames == 2 for m in models.values()):
+        raise SystemExit(f"{args.val} 里没有上一帧（prev_obs），不能评测两帧输入的模型")
+    trajs = episode_trajectories(val, args.starts_per_episode, args.horizon, args.seed)
     trajs += scenario_trajectories(args.per_scenario, args.seed, args.horizon, args.epsilon)
     print(f"共 {len(trajs)} 段，每段最多 {args.horizon} 步")
     results = {name: rollout(model, trajs, device) for name, model in models.items()}

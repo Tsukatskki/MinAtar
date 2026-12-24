@@ -20,6 +20,7 @@ from minatar import Environment  # noqa: E402
 
 from breakout_wm import EVENTS, ball_falling_low, label_event  # noqa: E402
 from wm_explore import ball_position, load, straight_baseline  # noqa: E402
+from wm_data_v2 import fix_trail  # noqa: E402
 
 ACTIONS = [0, 1, 3]
 ACTION_NAMES = {0: "不动", 1: "左移", 3: "右移"}
@@ -130,7 +131,10 @@ SCENARIOS = [
 
 
 def scenario_states(per_scenario, seed):
-    """依次生成每种局面的起始状态，每次产出 (局面编号, 游戏环境)。
+    """依次生成每种局面的起始状态，每次产出 (局面编号, 游戏环境, 上一帧画面)。
+
+    上一帧 = 摆好局面、真实游戏走那一步之前的画面。摆局时把尾迹改到"球按现在的方向飞来的那一格"，
+    让上一帧本身也是一张合乎规则的画面（只改尾迹，不影响之后的游戏过程，局面和以前完全一样）。
 
     产出的环境会在下一次循环被改写，需要保留就自己 deepcopy 一份。
     wm_probe 和 wm_rollout 都用它，同一个 seed 得到的局面完全一样。
@@ -150,11 +154,13 @@ def scenario_states(per_scenario, seed):
             g.strike = False
             if not prepare(rng, g):
                 continue
+            fix_trail(g)
+            prev = env.state()
             # 真实游戏先走一步：尾迹、strike、反弹都由游戏自己产生，保证局面是"合法"的
             _, done = env.act(int(rng.choice(ACTIONS)))
             if done or not check(g):
                 continue
-            yield s, env
+            yield s, env, prev
             made += 1
 
 
@@ -162,7 +168,7 @@ def make_probe(per_scenario, seed):
     """为每种局面生成 per_scenario 个起始状态，每个状态 3 个动作各试一次。"""
     columns = {k: [] for k in ("obs", "action", "reward", "done", "next_obs", "event", "refill", "scenario",
                                "strike", "ball_dir")}
-    for s, env in scenario_states(per_scenario, seed):
+    for s, env, _ in scenario_states(per_scenario, seed):
         g = env.env
         obs = env.state()
         for a in ACTIONS:
