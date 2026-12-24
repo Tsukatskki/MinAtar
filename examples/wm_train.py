@@ -52,8 +52,11 @@ class WorldModel(nn.Module):
     一路广播回每个格子，让每个格子也能知道全局情况。
     """
 
-    def __init__(self, width=64, blocks=4, coords=True):
+    def __init__(self, width=64, blocks=4, coords=True, ball="sigmoid"):
         super().__init__()
+        # ball="softmax"：球通道的 10x10 个分数不再是 100 个独立的"有没有"，而是摊平成一个
+        # "球在哪一格"的 100 选 1（训练用 100 类交叉熵，预测取概率最大的一格），保证正好一个球
+        self.ball_softmax = ball == "softmax"
         # 输入通道：4 个画面通道 + 3 个动作通道（独热，铺满整张图）+ 2 个坐标通道（让网络知道自己在哪一格）
         # coords=False 时去掉坐标通道：网络就只能靠画面内容（和图边缘的补零）判断位置
         self.use_coords = coords
@@ -100,39 +103,75 @@ class MLPWorldModel(nn.Module):
         return out[:, :400].view(-1, 4, 10, 10), out[:, 400], out[:, 401]
 
 
-def build_model(arch, width, blocks, coords=True):
+class ArgmaxBall(nn.Module):
+    """预测时的后处理，不重新训练：球只画在概率最大的那一格，保证正好一个球。
+
+    原来每个格子各自判断"有没有球"（概率 > 0.5 算有），可能一个都没有，也可能有两个。
+    这里把球通道改成：概率最大的格子 = 有，其余 = 没有。模型本身完全不变。
+    """
+
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def forward(self, obs, action):
+        pixel_logits, reward_logit, done_logit = self.model(obs, action)
+        best = pixel_logits[:, 1].flatten(1).argmax(dim=1)
+        onehot = F.one_hot(best, 100).bool().view(-1, 10, 10)
+        pixel_logits = pixel_logits.clone()
+        pixel_logits[:, 1] = torch.where(onehot, 20.0, -20.0)  # sigmoid 之后就是 1 和 0
+        return pixel_logits, reward_logit, done_logit
+
+
+def build_model(arch, width, blocks, coords=True, ball="sigmoid"):
     if arch == "mlp":
         return MLPWorldModel(width, blocks)
-    return WorldModel(width, blocks, coords)
+    return WorldModel(width, blocks, coords, ball)
+
+
+def for_inference(model):
+    """预测时用的版本：softmax 球的模型，球画在概率最大的那一格；其他模型原样返回。"""
+    return ArgmaxBall(model) if getattr(model, "ball_softmax", False) else model
 
 
 def load_model(path, device):
-    """读回训练好的模型（卷积或 MLP），切到评估模式。"""
+    """读回训练好的模型（卷积或 MLP），切到评估模式。softmax 球的模型会包成"球画在概率最大的一格"。"""
     ckpt = torch.load(path, map_location=device)
-    model = build_model(ckpt.get("arch", "cnn"), ckpt["width"], ckpt["blocks"], ckpt.get("coords", True)).to(device)
+    model = build_model(ckpt.get("arch", "cnn"), ckpt["width"], ckpt["blocks"], ckpt.get("coords", True),
+                        ckpt.get("ball", "sigmoid")).to(device)
     model.load_state_dict(ckpt["model"])
-    model.eval()
-    return model
+    return for_inference(model).eval()
+
+
+PARTS = ["挡板", "球", "尾迹", "砖块", "奖励", "结束"]  # 前 4 个是画面通道，顺序和通道一致
 
 
 def losses(model, batch):
-    """每个像素、奖励、结束都是"是/否"问题，所以都用二分类交叉熵。
+    """各部分的损失（对整批取平均），返回 {部分: 损失}，顺序同 PARTS。总损失 = 各部分直接相加。
 
+    每个像素、奖励、结束都是"是/否"问题，所以都用二分类交叉熵。
     像素损失按每张图求和（而不是求平均），否则 400 个像素里只有几个在变化，
     这几个像素的错误会被稀释到几乎看不见。
+
+    各部分都是负对数似然（单位 nats：模型对真实答案有多惊讶），直接相加 = 模型对整个下一帧有多惊讶，
+    所以系数全为 1 是有道理的。分开记录是为了看出有没有哪一部分被拖慢。
     """
     obs, action, next_obs, reward, done = batch
     pixel_logits, reward_logit, done_logit = model(obs, action)
-    pixel = F.binary_cross_entropy_with_logits(pixel_logits, next_obs, reduction="none").sum(dim=(1, 2, 3)).mean()
-    rew = F.binary_cross_entropy_with_logits(reward_logit, reward)
-    end = F.binary_cross_entropy_with_logits(done_logit, done)
-    return pixel, rew, end
+    per_channel = F.binary_cross_entropy_with_logits(pixel_logits, next_obs, reduction="none").sum(dim=(2, 3)).mean(dim=0)
+    parts = dict(zip(PARTS[:4], per_channel))
+    if getattr(model, "ball_softmax", False):  # 球：100 选 1，答案是真实球所在格子的编号
+        target = next_obs[:, 1].flatten(1).argmax(dim=1)
+        parts["球"] = F.cross_entropy(pixel_logits[:, 1].flatten(1), target)
+    parts["奖励"] = F.binary_cross_entropy_with_logits(reward_logit, reward)
+    parts["结束"] = F.binary_cross_entropy_with_logits(done_logit, done)
+    return parts
 
 
 @torch.no_grad()
 def predict(model, tensors, batch_size=4096):
-    """输出 0/1 的预测：概率 > 0.5 就当作"有"。"""
-    model.eval()
+    """输出 0/1 的预测：概率 > 0.5 就当作"有"（softmax 球：概率最大的一格）。"""
+    model = for_inference(model).eval()
     obs, action = tensors[0], tensors[1]
     pixels, rewards, dones = [], [], []
     for i in range(0, len(obs), batch_size):
@@ -148,12 +187,13 @@ def predict(model, tensors, batch_size=4096):
 
 @torch.no_grad()
 def mean_losses(model, tensors, batch_size=4096):
+    """整份数据上各部分的平均损失，顺序同 PARTS。"""
     model.eval()
-    totals = np.zeros(3)
+    totals = np.zeros(len(PARTS))
     n = len(tensors[0])
     for i in range(0, n, batch_size):
         batch = [t[i:i + batch_size] for t in tensors]
-        totals += np.array([l.item() for l in losses(model, batch)]) * len(batch[0])
+        totals += np.array([v.item() for v in losses(model, batch).values()]) * len(batch[0])
     return totals / n
 
 
@@ -166,41 +206,51 @@ def train(args):
     train_t, val_t = to_tensors(train_data, device), to_tensors(val_data, device)
     n = len(train_t[0])
 
-    model = build_model(args.arch, args.width, args.blocks, not args.no_coords).to(device)
+    model = build_model(args.arch, args.width, args.blocks, not args.no_coords, args.ball).to(device)
+    print(f"球的输出：{'100 选 1（softmax + 交叉熵）' if args.ball == 'softmax' else '每格独立判断（sigmoid）'}")
     print(f"结构: {args.arch}，训练样本 {n}，验证样本 {len(val_t[0])}，参数量 {sum(p.numel() for p in model.parameters()):,}")
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     steps_per_epoch = (n + args.batch_size - 1) // args.batch_size
+    if args.updates:  # 按参数更新次数训练：数据少的多训几轮，保证比较公平
+        args.epochs = max(1, round(args.updates / steps_per_epoch))
+    print(f"{args.epochs} 轮 × 每轮 {steps_per_epoch} 次 = {args.epochs * steps_per_epoch} 次参数更新")
+    show_every = max(1, args.epochs // 30)  # 轮数很多时，只打印约 30 行
     scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=args.lr,
                                                     total_steps=args.epochs * steps_per_epoch)
 
-    print(f"{'轮次':>4} {'训练损失':>10} {'验证: 像素':>10} {'奖励':>8} {'结束':>8} {'球位置':>8} {'整帧':>8} {'用时':>6}")
+    # 每一行：训练集上这一轮各部分的平均损失 | 验证集上各部分的损失 | 验证集球位置、整帧正确率
+    names = "".join(f"{k:>7}" for k in PARTS)
+    print(f"各部分损失（nats/条）。{'':>2}训练：{names}  ｜ 验证：{names}  ｜ {'球位置':>6}{'整帧':>7}{'用时':>6}")
     start = time.time()
     for epoch in range(1, args.epochs + 1):
         model.train()
         order = torch.randperm(n, device=device)
-        running = 0.0
+        running = np.zeros(len(PARTS))
         for i in range(0, n, args.batch_size):
             batch = [t[order[i:i + args.batch_size]] for t in train_t]
-            pixel, rew, end = losses(model, batch)
-            loss = pixel + rew + end
+            parts = losses(model, batch)
+            loss = sum(parts.values())  # 直接相加，系数全为 1
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
             scheduler.step()
-            running += loss.item() * len(batch[0])
+            running += np.array([v.item() for v in parts.values()]) * len(batch[0])
 
-        val_pixel, val_rew, val_end = mean_losses(model, val_t)
+        if epoch % show_every and epoch != args.epochs:
+            continue
+        val_parts = mean_losses(model, val_t)
         pred_obs, _, _ = predict(model, val_t)
         true_obs = val_data["next_obs"]
         ball_acc = np.mean(pred_obs[..., 1].reshape(len(pred_obs), -1).argmax(1)
                            == true_obs[..., 1].reshape(len(true_obs), -1).argmax(1))
         frame_acc = np.mean((pred_obs == true_obs).all(axis=(1, 2, 3)))
-        print(f"{epoch:>4} {running / n:>10.4f} {val_pixel:>10.4f} {val_rew:>8.4f} {val_end:>8.4f}"
-              f" {ball_acc:>8.2%} {frame_acc:>8.2%} {time.time() - start:>5.0f}s")
+        fmt = lambda v: "".join(f"{x:>8.4f}" for x in v)  # noqa: E731
+        print(f"第 {epoch:>3} 轮{'':>13}{fmt(running / n)}  ｜     {fmt(val_parts)}  ｜ "
+              f"{ball_acc:>7.2%}{frame_acc:>7.2%}{time.time() - start:>5.0f}s")
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     torch.save({"model": model.state_dict(), "arch": args.arch, "width": args.width, "blocks": args.blocks,
-                "coords": not args.no_coords}, args.output)
+                "coords": not args.no_coords, "ball": args.ball}, args.output)
     print(f"模型已保存到 {args.output}")
 
     print("\n===== 验证集上的完整评分 =====")
@@ -210,13 +260,17 @@ def train(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--train", type=Path, default=Path("data/breakout_train.npz"))
+    parser.add_argument("--train", type=Path, default=Path("data/breakout_train_v2_dedup.npz"))
     parser.add_argument("--val", type=Path, default=Path("data/breakout_val.npz"))
     parser.add_argument("--arch", choices=["cnn", "mlp"], default="cnn",
                         help="cnn: 卷积网络；mlp: 全连接网络（只能学到表象的对照）")
     parser.add_argument("--no-coords", action="store_true", help="卷积模型不加坐标通道")
+    parser.add_argument("--ball", choices=["sigmoid", "softmax"], default="sigmoid",
+                        help="球的输出：sigmoid 每格独立判断；softmax 100 选 1，保证正好一个球")
     parser.add_argument("--output", type=Path, default=None, help="默认 outputs/wm_<arch>.pt")
     parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--updates", type=int, default=None,
+                        help="按参数更新次数训练（会覆盖 --epochs）。v1 原样 30 轮 = 13650 次")
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=2e-3)
     parser.add_argument("--width", type=int, default=None, help="默认：cnn 64 个通道，mlp 每层 512 个神经元")

@@ -560,8 +560,8 @@ show();
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model", type=Path, default=Path("outputs/wm_cnn.pt"))
-    parser.add_argument("--train", type=Path, default=Path("data/breakout_train.npz"))
+    parser.add_argument("--model", type=Path, default=Path("outputs/d_cnn_v2d.pt"))
+    parser.add_argument("--train", type=Path, default=Path("data/breakout_train_v2_dedup.npz"))
     parser.add_argument("--per-scenario", type=int, default=1000, help="每种局面的起始状态数（每个状态 3 道题）")
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--examples", type=int, default=2)
